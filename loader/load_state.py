@@ -76,9 +76,18 @@ def extract(slug, workdir):
     url = GEOFABRIK.format(slug=slug)
     print(f"Downloading {url}", flush=True)
     req = urllib.request.Request(url, headers={"User-Agent": "RoadsideNights-loader/1.0"})
-    with urllib.request.urlopen(req, timeout=600) as r, open(pbf, "wb") as f:
-        while chunk := r.read(1 << 20):
-            f.write(chunk)
+    for attempt in range(1, 6):  # retry brief network hiccups
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r, open(pbf, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+            break
+        except OSError as e:
+            if attempt == 5:
+                raise
+            wait = 30 * attempt
+            print(f"Download failed ({e}); retrying in {wait}s", flush=True)
+            time.sleep(wait)
     filtered = os.path.join(workdir, f"{slug}-stops.osm.pbf")
     run(["osmium", "tags-filter", pbf, *FILTERS, "-o", filtered, "--overwrite"])
     out = os.path.join(workdir, f"{slug}-stops.geojsonseq")
