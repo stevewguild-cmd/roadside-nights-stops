@@ -25,6 +25,7 @@ jobs:
         run: pip install "psycopg[binary]>=3.2,<3.3"
       - name: Load stops
         env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           STATES: ${{ github.event.inputs.states || 'all' }}
         run: python loader/load_state.py $STATES
