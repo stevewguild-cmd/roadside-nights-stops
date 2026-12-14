@@ -11,9 +11,36 @@ on:
     - cron: "17 7 3 * *"   # monthly refresh, 3rd of each month
 
 jobs:
-  load:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    outputs:
+      states: ${{ steps.list.outputs.states }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          STATES: ${{ github.event.inputs.states || 'all' }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import ast, json, os
+          src = open("loader/load_state.py").read()
+          tree = ast.parse(src)
+          all_states = next(ast.literal_eval(n.value) for n in tree.body
+                            if isinstance(n, ast.Assign) and n.targets[0].id == "STATES")
+          wanted = os.environ["STATES"].split()
+          slugs = list(all_states) if wanted in ([], ["all"]) else wanted
+          print("states=" + json.dumps(slugs))
+          EOF
+
+  load:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5          # be polite to Geofabrik's download servers
+      matrix:
+        state: ${{ fromJSON(needs.plan.outputs.states) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install osmium
@@ -23,9 +50,8 @@ jobs:
           python-version: "3.12"
       - name: Install Python packages
         run: pip install "psycopg[binary]>=3.2,<3.3"
-      - name: Load stops
+      - name: Load ${{ matrix.state }}
         env:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          STATES: ${{ github.event.inputs.states || 'all' }}
-        run: python loader/load_state.py $STATES
+        run: python loader/load_state.py ${{ matrix.state }}
