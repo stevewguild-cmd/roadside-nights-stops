@@ -1,0 +1,30 @@
+name: Load stops
+
+on:
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "Geofabrik state names separated by spaces (e.g. alabama new-jersey), or all"
+        required: true
+        default: "delaware"
+  schedule:
+    - cron: "17 7 3 * *"   # monthly refresh, 3rd of each month
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install osmium
+        run: sudo apt-get update && sudo apt-get install -y osmium-tool
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3"
+      - name: Load stops
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          STATES: ${{ github.event.inputs.states || 'all' }}
+        run: python loader/load_state.py $STATES
