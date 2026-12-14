@@ -144,13 +144,23 @@ def load(conn, state, rows):
     return loaded
 
 
+def connect():
+    """Connect with just the password secret (DB_PASSWORD); fall back to a full DATABASE_URL."""
+    if os.environ.get("DB_PASSWORD"):
+        return psycopg.connect(
+            host="aws-1-us-east-2.pooler.supabase.com", port=5432, dbname="postgres",
+            user="postgres.frueniflnzbkqnwgnyes", password=os.environ["DB_PASSWORD"].strip(),
+            sslmode="require", autocommit=True)
+    return psycopg.connect(os.environ["DATABASE_URL"].strip(), autocommit=True)
+
+
 def main(argv):
     slugs = list(STATES) if argv in ([], ["all"]) else argv
     unknown = [s for s in slugs if s not in STATES]
     if unknown:
         sys.exit(f"Unknown state names: {unknown}. Use Geofabrik names like new-jersey.")
     failures = []
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+    with connect() as conn:
         for slug in slugs:
             t0 = time.time()
             try:
