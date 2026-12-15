@@ -58,7 +58,8 @@ def fetch_all():
             chunk = ids[i:i + 250]
             data = query({"objectIds": ",".join(map(str, chunk)),
                           "outFields": ",".join(FIELDS), "returnGeometry": "false"})
-            rows.extend(f.get("attributes") or {} for f in (data.get("features") or []))
+            rows.extend({k.upper(): v for k, v in (f.get("attributes") or {}).items()}
+                        for f in (data.get("features") or []))  # server returns lowercase names
             time.sleep(0.5)
     print(f"fetched {len(rows)} sites", flush=True)
     return rows
@@ -99,6 +100,9 @@ def main():
         if s[0] not in stops or s[2] == "campground":
             stops[s[0]] = s
     print(f"{len(sites)} Forest Service sites, {len(stops)} usable camping sites", flush=True)
+    if not stops:
+        sys.exit("No usable sites after reading the data; nothing changed. First record: %r"
+                 % (sites[0] if sites else None))
     with connect() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("insert into public.load_runs (state, message) values ('US', 'usfs') "
                     "returning id, started_at")
