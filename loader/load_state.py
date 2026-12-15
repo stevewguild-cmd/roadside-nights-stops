@@ -65,6 +65,12 @@ FILTERS = [
 
 DISPERSED_CAMP_TYPES = {"wildcamp", "non_designated"}
 
+# Map features we never load, even if OpenStreetMap still lists them. Mis-tagged places that
+# would mislead travelers. Add the id ("n" node / "w" way / "r" relation + OSM id) and a note.
+NEVER_LOAD = {
+    "n1674050347",  # "Bowling Green Drug Rehab" (PA), tagged as a hostel in OSM. Removed Dec 15, 2026.
+}
+
 
 def parking_brand(tags):
     """The PARKING_BRANDS prefix this feature matches (grouped), or None."""
@@ -182,7 +188,7 @@ def read_features(path):
             props = feat.get("properties") or {}
             tags = {k: v for k, v in props.items() if not k.startswith("@")}
             stop_type = classify(tags)
-            if not stop_type or not feat.get("geometry"):
+            if not stop_type or not feat.get("geometry") or osm_id(props) in NEVER_LOAD:
                 continue
             row = (tags, stop_type, feat["geometry"])
             if stop_type == "overnight_parking":
