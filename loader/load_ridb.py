@@ -155,6 +155,7 @@ def main(argv):
             try:
                 facilities = fetch_state(code, key)
                 stops = [s for s in map(to_stop, (f for f in facilities if in_state(f, code))) if s]
+                stops = list({s[0]: s for s in stops}.values())  # RIDB can repeat a facility across pages
                 attached, added = load(conn, code, stops)
                 print(f"{code}: {len(facilities)} facilities, {len(stops)} campgrounds -> "
                       f"{attached} matched OSM, {added} new", flush=True)
