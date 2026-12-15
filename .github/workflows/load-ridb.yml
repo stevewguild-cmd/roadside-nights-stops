@@ -1,0 +1,28 @@
+name: Load Recreation.gov only
+
+on:
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "State names or two-letter codes separated by spaces (e.g. arizona or AZ NM), or all"
+        required: true
+        default: "arizona"
+
+jobs:
+  ridb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3"
+      - name: Load Recreation.gov campgrounds
+        env:
+          RIDB_API_KEY: ${{ secrets.RIDB_API_KEY }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          STATES: ${{ github.event.inputs.states }}
+        run: python loader/load_ridb.py $STATES
