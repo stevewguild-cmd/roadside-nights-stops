@@ -136,16 +136,21 @@ def load(conn, state, rows):
                 on conflict (id) do update set
                   name = excluded.name, stop_type = excluded.stop_type, state = excluded.state,
                   lat = excluded.lat, lon = excluded.lon, geom = excluded.geom,
-                  tags = excluded.tags, last_seen = excluded.last_seen
+                  tags = excluded.tags || case when (public.stops.tags -> 'ridb') is not null
+                           then jsonb_build_object('ridb', public.stops.tags -> 'ridb')
+                           else '{}'::jsonb end,
+                  last_seen = excluded.last_seen
             """, {"state": state})
             loaded = cur.rowcount
-            # Remove this state's stops that no longer exist in OSM, but only when the new load
+            # Remove this state's OSM stops that no longer exist in OSM, but only when the new load
             # looks complete (guards against a bad or partial download wiping good data).
-            cur.execute("select count(*) from public.stops where state = %s and last_seen < %s",
+            cur.execute("""select count(*) from public.stops
+                           where state = %s and source = 'osm' and last_seen < %s""",
                         (state, started))
             stale = cur.fetchone()[0]
             if stale and loaded >= stale * 2:
-                cur.execute("delete from public.stops where state = %s and last_seen < %s",
+                cur.execute("""delete from public.stops
+                               where state = %s and source = 'osm' and last_seen < %s""",
                             (state, started))
             cur.execute("""update public.load_runs set finished_at = now(), rows_loaded = %s,
                            status = 'ok', message = %s where id = %s""",
