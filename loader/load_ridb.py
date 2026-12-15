@@ -25,7 +25,7 @@ def fetch_state(code, key):
     rows, offset = [], 0
     while True:
         url = API + "?" + urllib.parse.urlencode(
-            {"state": code, "limit": 50, "offset": offset, "full": "true"})
+            {"state": code, "limit": 50, "offset": offset, "full": "true", "apikey": key})
         req = urllib.request.Request(url, headers={"apikey": key, "accept": "application/json",
                                                    "User-Agent": "RoadsideNights-loader/1.0"})
         for attempt in range(1, 6):
@@ -145,7 +145,10 @@ def load(conn, code, stops):
 def main(argv):
     codes = (sorted(set(STATES.values())) if argv in ([], ["all"])
              else [STATES.get(a, a).upper() for a in argv])  # accepts 'arizona' or 'AZ'
-    key = os.environ["RIDB_API_KEY"].strip()
+    key = os.environ["RIDB_API_KEY"].strip().strip('"').strip("'")
+    looks_like_uuid = len(key) == 36 and key.count("-") == 4
+    print(f"Using RIDB key: {len(key)} characters, "
+          f"{'looks like' if looks_like_uuid else 'does NOT look like'} a standard RIDB key", flush=True)
     failures = []
     with connect() as conn:
         for code in codes:
