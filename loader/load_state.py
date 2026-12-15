@@ -31,13 +31,52 @@ STATES = {
 
 GEOFABRIK = "https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf"
 
+# Big-box stores and truck stops that often allow overnight parking (by brand or name).
+# Matching is on the start of the brand/name, lowercased. Policies vary by store: the app
+# must show these as "often allowed, check signs / ask the store".
+PARKING_BRANDS = {
+    "walmart": "big_box", "cracker barrel": "big_box", "cabela's": "big_box",
+    "bass pro": "big_box", "camping world": "big_box",
+    "love's": "truck_stop", "pilot": "truck_stop", "flying j": "truck_stop", "ta": "truck_stop",
+    "ta travel": "truck_stop", "travelcenters of america": "truck_stop", "ta express": "truck_stop",
+    "petro": "truck_stop",
+}
+PARKING_EXACT = ["Walmart", "Walmart Supercenter", "Cracker Barrel",
+                 "Cracker Barrel Old Country Store", "Cabela's", "Bass Pro Shops",
+                 "Bass Pro Shops Outdoor World", "Camping World", "Love's",
+                 "Love's Travel Stop", "Love's Travel Stops", "Pilot", "Pilot Travel Center",
+                 "Pilot Travel Centers", "Flying J", "Flying J Travel Center", "TA",
+                 "TA Travel Center", "TravelCenters of America", "TA Express", "Petro",
+                 "Petro Stopping Center", "Petro Stopping Centers"]
+SKIP_WORDS = ("neighborhood market", "pharmacy", "vision", "auto care", "tire", "fuel station",
+              "dog", "photo", "bank", "atm")
+
 # OSM features we keep (osmium tags-filter expressions).
 FILTERS = [
     "nwr/tourism=camp_site,caravan_site,hostel",
     "nwr/highway=rest_area,services",
+    "nwr/brand=" + ",".join(PARKING_EXACT),
+    "nwr/name=" + ",".join(PARKING_EXACT),
 ]
 
 DISPERSED_CAMP_TYPES = {"wildcamp", "non_designated"}
+
+
+def parking_kind(tags):
+    """'big_box' / 'truck_stop' for stores and truck stops that often allow overnight parking."""
+    label = (tags.get("brand") or tags.get("name") or "").strip().lower()
+    name = (tags.get("name") or "").lower()
+    if not label or any(w in name for w in SKIP_WORDS):
+        return None
+    for prefix, kind in PARKING_BRANDS.items():
+        if label == prefix or label.startswith(prefix + " ") or label.startswith(prefix + "'"):
+            if kind == "big_box" and prefix == "walmart" and tags.get("amenity") == "fuel":
+                return None  # Walmart gas station, not the store lot
+            if prefix == "pilot" and tags.get("amenity") not in ("fuel", None) and \
+                    "travel" not in label:
+                return None
+            return kind
+    return None
 
 
 def classify(tags):
@@ -58,7 +97,17 @@ def classify(tags):
                 or tags.get("dispersed") == "yes"):
             return "dispersed_camping"
         return "campground"
+    if parking_kind(tags):
+        return "overnight_parking"
     return None
+
+
+def first_point(geom):
+    """A rough representative lon/lat for de-duplicating nearby features."""
+    c = geom.get("coordinates")
+    while isinstance(c, list) and c and isinstance(c[0], list):
+        c = c[0]
+    return c if isinstance(c, list) and len(c) >= 2 else None
 
 
 def osm_id(props):
@@ -98,7 +147,7 @@ def extract(slug, workdir):
 
 
 def read_features(path):
-    rows = {}
+    rows, seen_parking = {}, set()
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip().lstrip("\x1e")
@@ -110,6 +159,17 @@ def read_features(path):
             stop_type = classify(tags)
             if not stop_type or not feat.get("geometry"):
                 continue
+            if stop_type == "overnight_parking":
+                tags["parking_kind"] = parking_kind(tags)
+                # A store and its fuel canopy are often separate map features: keep one
+                # per brand within ~300 m.
+                pt = first_point(feat["geometry"])
+                if pt:
+                    key = ((tags.get("brand") or tags.get("name") or "").lower()[:12],
+                           round(pt[0] / 0.004), round(pt[1] / 0.003))
+                    if key in seen_parking:
+                        continue
+                    seen_parking.add(key)
             rows[osm_id(props)] = (tags.get("name"), stop_type, json.dumps(tags),
                                    json.dumps(feat["geometry"]))
     return rows
