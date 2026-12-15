@@ -4,6 +4,7 @@ Usage:  python loader/load_state.py alabama new-jersey      (or: all)
 Needs:  osmium-tool on PATH, psycopg 3, env DATABASE_URL (Supabase session pooler URL).
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -49,7 +50,10 @@ PARKING_EXACT = ["Walmart", "Walmart Supercenter", "Cracker Barrel",
                  "TA Travel Center", "TravelCenters of America", "TA Express", "Petro",
                  "Petro Stopping Center", "Petro Stopping Centers"]
 SKIP_WORDS = ("neighborhood market", "pharmacy", "vision", "auto care", "tire", "fuel station",
-              "dog", "photo", "bank", "atm")
+              "dog", "photo", "bank", "atm", "garden center", "garden centre")
+# Brands that are one business for de-duplication (a store and its fuel/truck lot = one stop).
+BRAND_GROUP = {"ta travel": "ta", "travelcenters of america": "ta", "ta express": "ta"}
+SAME_STOP_METERS = 300
 
 # OSM features we keep (osmium tags-filter expressions).
 FILTERS = [
@@ -60,6 +64,15 @@ FILTERS = [
 ]
 
 DISPERSED_CAMP_TYPES = {"wildcamp", "non_designated"}
+
+
+def parking_brand(tags):
+    """The PARKING_BRANDS prefix this feature matches (grouped), or None."""
+    label = (tags.get("brand") or tags.get("name") or "").strip().lower()
+    for prefix in sorted(PARKING_BRANDS, key=len, reverse=True):
+        if label == prefix or label.startswith(prefix + " ") or label.startswith(prefix + "'"):
+            return BRAND_GROUP.get(prefix, prefix)
+    return None
 
 
 def parking_kind(tags):
@@ -146,8 +159,20 @@ def extract(slug, workdir):
     return out
 
 
+def meters_apart(a, b):
+    """Approximate ground distance between two lon/lat points (fine at a few hundred metres)."""
+    dx = (a[0] - b[0]) * 111_320 * math.cos(math.radians((a[1] + b[1]) / 2))
+    dy = (a[1] - b[1]) * 110_540
+    return math.hypot(dx, dy)
+
+
+def keep_priority(tags, geom):
+    """Lower sorts first: prefer the store/lot itself over a fuel canopy, and areas over points."""
+    return (tags.get("amenity") == "fuel", geom.get("type") == "Point", not tags.get("name"))
+
+
 def read_features(path):
-    rows, seen_parking = {}, set()
+    rows, parking = {}, []
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip().lstrip("\x1e")
@@ -159,20 +184,26 @@ def read_features(path):
             stop_type = classify(tags)
             if not stop_type or not feat.get("geometry"):
                 continue
+            row = (tags, stop_type, feat["geometry"])
             if stop_type == "overnight_parking":
                 tags["parking_kind"] = parking_kind(tags)
-                # A store and its fuel canopy are often separate map features: keep one
-                # per brand within ~300 m.
-                pt = first_point(feat["geometry"])
-                if pt:
-                    key = ((tags.get("brand") or tags.get("name") or "").lower()[:12],
-                           round(pt[0] / 0.004), round(pt[1] / 0.003))
-                    if key in seen_parking:
-                        continue
-                    seen_parking.add(key)
-            rows[osm_id(props)] = (tags.get("name"), stop_type, json.dumps(tags),
-                                   json.dumps(feat["geometry"]))
-    return rows
+                parking.append((osm_id(props), row))
+            else:
+                rows[osm_id(props)] = row
+    # A store, its fuel station and its truck lot are often separate map features:
+    # keep one per brand within SAME_STOP_METERS. Different brands next door both stay.
+    kept = {}
+    parking.sort(key=lambda r: keep_priority(r[1][0], r[1][2]))
+    for rid, row in parking:
+        pt = first_point(row[2])
+        brand = parking_brand(row[0])
+        if pt and any(meters_apart(pt, q) <= SAME_STOP_METERS for q in kept.get(brand, [])):
+            continue
+        if pt:
+            kept.setdefault(brand, []).append(pt)
+        rows[rid] = row
+    return {rid: (tags.get("name"), stop_type, json.dumps(tags), json.dumps(geom))
+            for rid, (tags, stop_type, geom) in rows.items()}
 
 
 def load(conn, state, rows):
