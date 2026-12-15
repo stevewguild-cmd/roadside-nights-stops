@@ -34,6 +34,9 @@ def fetch_state(code, key):
                     data = json.load(r)
                 break
             except OSError as e:
+                if getattr(e, "code", None) in (401, 403):
+                    sys.exit("Recreation.gov rejected the API key (HTTP %s). "
+                             "Check the RIDB_API_KEY secret in GitHub." % e.code)
                 if attempt == 5:
                     raise
                 print(f"{code}: request failed ({e}); retrying", flush=True)
