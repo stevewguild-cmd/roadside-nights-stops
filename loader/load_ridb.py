@@ -1,114 +1,214 @@
 """Load federal campgrounds from Recreation.gov (RIDB) into the stops table.
 
-Usage:  python loader/load_ridb.py AZ NM UT      (two-letter states, or: all)
-Needs:  env RIDB_API_KEY, plus DB_PASSWORD (or DATABASE_URL) like load_state.py.
+Usage:  python loader/load_ridb.py all            (or state names / two-letter codes: AZ NM utah)
+Needs:  DB_PASSWORD (or DATABASE_URL) like load_state.py. No API key needed.
 
-A Recreation.gov campground that matches an OpenStreetMap campground within 300 m is
-attached to that stop (tags.ridb) instead of being added twice. Unmatched ones are added
-as their own stops with source = 'ridb'. Data Source: Recreation.gov.
+Reads Recreation.gov's full daily data download (every facility, all states) instead of asking
+the API state by state; the API's state filter silently left out about half of the campgrounds.
+
+Each campground's map pin comes from Recreation.gov's own coordinates, and its state is taken
+from where that pin sits (the state of the nearest mapped stop), not from the mailing address,
+which is often missing or is an agency office. tags.ridb records where each piece came from:
+  location        "Recreation.gov coordinates" (+ "(approximate)" when the pin looks rough)
+  state_source    "nearest mapped stop" | "address on file"
+  address         the address on file, if any (may be an office, not the campground)
+  agency          the managing agency from Recreation.gov, e.g. "US Army Corps of Engineers"
+so a source that proves faulty can be found with a query on those fields.
+
+A Recreation.gov campground within 300 m of an OpenStreetMap campground is attached to it
+(tags.ridb) instead of being added twice; if two Recreation.gov campgrounds are nearest the
+same OSM campground, only the closer one attaches and the other is added as its own stop.
+Unmatched ones are added with source = 'ridb'. Data Source: Recreation.gov.
 """
+import csv
+import io
 import json
-import os
 import sys
+import tempfile
 import time
-import urllib.parse
 import urllib.request
+import zipfile
 
 from load_state import STATES, connect
 
-API = "https://ridb.recreation.gov/api/v1/facilities"
-CAMP_TYPES = {"campground"}
+EXPORT = "https://ridb.recreation.gov/downloads/RIDBFullExport_V1_CSV.zip"
 MATCH_METERS = 300
+NEAR_STATE_METERS = 25000     # trust the nearest mapped stop's state within this distance
+FAR_STATE_METERS = 300000     # last resort when there is no address on file
+MIN_COMPLETE = 0.8            # only clean out old rows if this load found >= 80% as many
 
 
-def fetch_state(code, key):
-    rows, offset = [], 0
-    while True:
-        url = API + "?" + urllib.parse.urlencode(
-            {"state": code, "limit": 50, "offset": offset, "full": "true", "apikey": key})
-        req = urllib.request.Request(url, headers={"apikey": key, "accept": "application/json",
-                                                   "User-Agent": "RoadsideNights-loader/1.0"})
-        for attempt in range(1, 6):
+def download(path):
+    for attempt in range(1, 6):
+        try:
+            req = urllib.request.Request(EXPORT, headers={"User-Agent": "RoadsideNights-loader/2.0"})
+            with urllib.request.urlopen(req, timeout=300) as r, open(path, "wb") as out:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            return
+        except OSError as e:
+            if attempt == 5:
+                raise
+            print(f"download failed ({e}); retrying", flush=True)
+            time.sleep(30 * attempt)
+
+
+def rows(z, name):
+    with z.open(name) as f:
+        yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig", newline=""))
+
+
+def decimals(s):
+    s = (s or "").strip()
+    return len(s.split(".")[1].rstrip("0")) if "." in s else 0
+
+
+def agency_name(orgs, org_id):
+    """Walk up from the facility's organization to the federal agency it belongs to."""
+    seen = set()
+    while org_id in orgs and org_id not in seen:
+        seen.add(org_id)
+        o = orgs[org_id]
+        if (o.get("OrgType") or "").strip().lower() == "federal agency" or not o.get("OrgParentID"):
+            return (o.get("OrgName") or "").strip() or None
+        org_id = o["OrgParentID"].strip()
+    return None
+
+
+def read_export(path):
+    with zipfile.ZipFile(path) as z:
+        orgs = {r["OrgID"].strip(): r for r in rows(z, "Organizations_API_v1.csv")}
+        addr = {}
+        for a in rows(z, "FacilityAddresses_API_v1.csv"):
+            st = (a.get("AddressStateCode") or "").strip().upper()
+            parts = [(a.get(k) or "").strip() for k in ("FacilityStreetAddress1", "City")]
+            text = ", ".join(p for p in parts if p)
+            if st:
+                text = (text + ", " if text else "") + st + (" " + a["PostalCode"].strip()
+                                                            if (a.get("PostalCode") or "").strip() else "")
+            fid = a["FacilityID"].strip()
+            if fid not in addr or (a.get("FacilityAddressType") or "").lower().startswith("physical"):
+                addr[fid] = (st if len(st) == 2 else None, text or None)
+        camps = []
+        for f in rows(z, "Facilities_API_v1.csv"):
+            if (f.get("FacilityTypeDescription") or "").strip().lower() != "campground":
+                continue
+            if (f.get("Enabled") or "").strip().lower() == "false":
+                continue
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    data = json.load(r)
-                break
-            except OSError as e:
-                if getattr(e, "code", None) in (401, 403):
-                    sys.exit("Recreation.gov rejected the API key (HTTP %s). "
-                             "Check the RIDB_API_KEY secret in GitHub." % e.code)
-                if attempt == 5:
-                    raise
-                print(f"{code}: request failed ({e}); retrying", flush=True)
-                time.sleep(15 * attempt)
-        batch = data.get("RECDATA") or []
-        rows.extend(batch)
-        total = int(((data.get("METADATA") or {}).get("RESULTS") or {}).get("TOTAL_COUNT") or 0)
-        offset += len(batch)
-        time.sleep(1.3)  # stay under RIDB's rate limit
-        if not batch or offset >= total:
-            return rows
+                lat, lon = float(f["FacilityLatitude"]), float(f["FacilityLongitude"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if not (17 <= lat <= 72 and -180 <= lon <= -64):   # no pin, or not in the US
+                continue
+            camps.append((f, lat, lon))
+    # Pins shared by two or more campgrounds, or with 2 or fewer decimals (~1 km), are rough.
+    pins = {}
+    for f, lat, lon in camps:
+        pins[(lat, lon)] = pins.get((lat, lon), 0) + 1
+    out = {}
+    for f, lat, lon in camps:
+        fid = f["FacilityID"].strip()
+        rough = (pins[(lat, lon)] > 1
+                 or min(decimals(f["FacilityLatitude"]), decimals(f["FacilityLongitude"])) <= 2)
+        addr_state, addr_text = addr.get(fid, (None, None))
+        info = {
+            "facility_id": fid,
+            "name": f.get("FacilityName"),
+            "reservable": (f.get("Reservable") or "").strip().lower() == "true",
+            "fee": (f.get("FacilityUseFeeDescription") or "").strip()[:500] or None,
+            "phone": (f.get("FacilityPhone") or "").strip() or None,
+            "url": f"https://www.recreation.gov/camping/campgrounds/{fid}",
+            "updated": (f.get("LastUpdatedDate") or "").strip() or None,
+            "source": "Recreation.gov",
+            "agency": agency_name(orgs, (f.get("ParentOrgID") or "").strip()),
+            "address": addr_text,
+            "location": "Recreation.gov coordinates" + (" (approximate)" if rough else ""),
+        }
+        out["ridb:" + fid] = ("ridb:" + fid, (f.get("FacilityName") or "").strip() or None,
+                              lat, lon, addr_state, info)
+    return list(out.values())
 
 
-def in_state(f, code):
-    """Double-check the facility's own address state (if it lists one)."""
-    states = {(a.get("AddressStateCode") or "").strip().upper()
-              for a in (f.get("FACILITYADDRESS") or [])} - {""}
-    return not states or code in states
-
-
-def to_stop(f):
-    if (f.get("FacilityTypeDescription") or "").strip().lower() not in CAMP_TYPES:
-        return None
-    if f.get("Enabled") is False:
-        return None
-    lat, lon = f.get("FacilityLatitude"), f.get("FacilityLongitude")
-    try:
-        lat, lon = float(lat), float(lon)
-    except (TypeError, ValueError):
-        return None
-    if not lat or not lon:
-        return None
-    fid = str(f.get("FacilityID"))
-    info = {
-        "facility_id": fid,
-        "name": f.get("FacilityName"),
-        "reservable": f.get("Reservable"),
-        "fee": (f.get("FacilityUseFeeDescription") or "").strip()[:500] or None,
-        "phone": f.get("FacilityPhone") or None,
-        "url": f"https://www.recreation.gov/camping/campgrounds/{fid}",
-        "updated": f.get("LastUpdatedDate"),
-        "source": "Recreation.gov",
-    }
-    return ("ridb:" + fid, f.get("FacilityName"), lat, lon, json.dumps(info))
-
-
-def load(conn, code, stops):
+def load(conn, stops, codes):
     with conn.transaction():
         with conn.cursor() as cur:
-            cur.execute("insert into public.load_runs (state, message) values (%s, 'ridb') "
-                        "returning id, started_at", (code,))
-            run_id, started = cur.fetchone()
             cur.execute("""create temp table ridb_in (id text, name text, lat float8, lon float8,
-                           info jsonb) on commit drop""")
-            with cur.copy("copy ridb_in (id, name, lat, lon, info) from stdin") as cp:
-                for row in stops:
-                    cp.write_row(row)
+                           addr_state text, info jsonb, state text, state_source text,
+                           geog extensions.geography) on commit drop""")
+            with cur.copy("copy ridb_in (id, name, lat, lon, addr_state, info) from stdin") as cp:
+                for (sid, name, lat, lon, addr_state, info) in stops:
+                    cp.write_row((sid, name, lat, lon, addr_state, json.dumps(info)))
+            cur.execute("""update ridb_in set geog = extensions.st_setsrid(
+                             extensions.st_makepoint(lon, lat), 4326)::extensions.geography""")
+            # State from where the pin sits: the nearest mapped stop's state.
+            cur.execute("""
+                update ridb_in r set state = n.state, state_source = 'nearest mapped stop'
+                from (select r2.id, s.state, extensions.st_distance(s.geom, r2.geog) d
+                      from ridb_in r2
+                      cross join lateral (select s.state, s.geom from public.stops s
+                                          where s.source = 'osm' and s.state is not null
+                                          order by s.geom operator(extensions.<->) r2.geog
+                                          limit 1) s) n
+                where n.id = r.id and n.d <= %(near)s
+            """, {"near": NEAR_STATE_METERS})
+            cur.execute("""update ridb_in set state = addr_state, state_source = 'address on file'
+                           where state is null and addr_state is not null""")
+            cur.execute("""
+                update ridb_in r set state = n.state, state_source = 'nearest mapped stop'
+                from (select r2.id, s.state, extensions.st_distance(s.geom, r2.geog) d
+                      from ridb_in r2
+                      cross join lateral (select s.state, s.geom from public.stops s
+                                          where s.source = 'osm' and s.state is not null
+                                          order by s.geom operator(extensions.<->) r2.geog
+                                          limit 1) s) n
+                where n.id = r.id and r.state is null and n.d <= %(far)s
+            """, {"far": FAR_STATE_METERS})
+            cur.execute("""update ridb_in set info = info || jsonb_build_object('state_source', state_source)
+                           where state is not null""")
+            if codes is not None:
+                cur.execute("delete from ridb_in where state is null or state <> all(%s)", (codes,))
+            else:
+                cur.execute("delete from ridb_in where state is null")
+            cur.execute("select count(*) from ridb_in")
+            found = cur.fetchone()[0]
+
+            # Previous count, to judge whether this load looks complete.
+            scope = "true" if codes is None else "s.state = any(%(codes)s)"
+            cur.execute(f"""select count(*) from public.stops s
+                            where s.tags ? 'ridb' and {scope}""", {"codes": codes})
+            before = cur.fetchone()[0]
+            complete = found >= before * MIN_COMPLETE
+            if not complete:
+                raise RuntimeError(f"Only {found} campgrounds found vs {before} already loaded; "
+                                   "the download looks incomplete, so nothing was changed.")
+
+            cur.execute("select now()")
+            started = cur.fetchone()[0]
+
+            # Match each Recreation.gov campground to its nearest OSM campground within 300 m;
+            # each OSM campground keeps only the closest Recreation.gov campground.
             cur.execute("""
                 create temp table ridb_match on commit drop as
-                select r.id as ridb_id, m.id as stop_id
+                select distinct on (m.stop_id) r.id as ridb_id, m.stop_id
                 from ridb_in r
                 cross join lateral (
-                    select s.id from public.stops s
+                    select s.id as stop_id, extensions.st_distance(s.geom, r.geog) as d
+                    from public.stops s
                     where s.source = 'osm'
                       and s.stop_type in ('campground', 'dispersed_camping')
-                      and extensions.st_dwithin(s.geom,
-                            extensions.st_setsrid(extensions.st_makepoint(r.lon, r.lat), 4326)::extensions.geography,
-                            %(m)s)
-                    order by s.geom operator(extensions.<->)
-                             extensions.st_setsrid(extensions.st_makepoint(r.lon, r.lat), 4326)::extensions.geography
+                      and extensions.st_dwithin(s.geom, r.geog, %(m)s)
+                    order by s.geom operator(extensions.<->) r.geog
                     limit 1) m
+                order by m.stop_id, m.d
             """, {"m": MATCH_METERS})
+            # Clear old Recreation.gov details from OSM stops in scope, then re-attach.
+            cur.execute(f"""update public.stops s set tags = s.tags - 'ridb'
+                            where s.source = 'osm' and s.tags ? 'ridb' and {scope}""",
+                        {"codes": codes})
             cur.execute("""
                 update public.stops s set tags = s.tags || jsonb_build_object('ridb', r.info)
                 from ridb_match x join ridb_in r on r.id = x.ridb_id
@@ -117,53 +217,50 @@ def load(conn, code, stops):
             attached = cur.rowcount
             cur.execute("""
                 insert into public.stops (id, name, stop_type, state, lat, lon, geom, tags, source, last_seen)
-                select r.id, r.name, 'campground', %(state)s, r.lat, r.lon,
-                       extensions.st_setsrid(extensions.st_makepoint(r.lon, r.lat), 4326)::extensions.geography,
+                select r.id, r.name, 'campground', r.state, r.lat, r.lon, r.geog,
                        jsonb_build_object('ridb', r.info), 'ridb', now()
                 from ridb_in r
                 where r.id not in (select ridb_id from ridb_match)
                 on conflict (id) do update set
-                  name = excluded.name, lat = excluded.lat, lon = excluded.lon,
+                  name = excluded.name, state = excluded.state, lat = excluded.lat, lon = excluded.lon,
                   geom = excluded.geom, tags = excluded.tags, last_seen = excluded.last_seen
-            """, {"state": code})
+            """)
             added = cur.rowcount
-            # Federal-only stops that are no longer listed (or now match an OSM stop) go away,
-            # but only when this load looks complete.
-            cur.execute("""select count(*) from public.stops
-                           where state = %s and source = 'ridb' and last_seen < %s""", (code, started))
-            stale = cur.fetchone()[0]
-            if stale and (added + attached) >= stale * 2:
-                cur.execute("""delete from public.stops
-                               where state = %s and source = 'ridb' and last_seen < %s""",
-                            (code, started))
-            cur.execute("""update public.load_runs set finished_at = now(), rows_loaded = %s,
-                           status = 'ok', message = %s where id = %s""",
-                        (added + attached, f"ridb: {attached} attached to OSM, {added} added", run_id))
-    return attached, added
+            # Recreation.gov-only stops no longer listed (or now attached to an OSM stop) go away.
+            cur.execute(f"""delete from public.stops s
+                            where s.source = 'ridb' and s.last_seen < %(started)s and {scope}""",
+                        {"started": started, "codes": codes})
+            removed = cur.rowcount
+            # One history row per state, like the other loaders.
+            cur.execute("""
+                insert into public.load_runs (state, started_at, finished_at, rows_loaded, status, message)
+                select r.state, %(started)s, now(), count(*), 'ok',
+                       'ridb (full download): ' || count(*) filter (where x.ridb_id is not null)
+                       || ' attached to OSM, ' || count(*) filter (where x.ridb_id is null) || ' added'
+                from ridb_in r left join ridb_match x on x.ridb_id = r.id
+                group by r.state
+            """, {"started": started})
+    return found, attached, added, removed, before
 
 
 def main(argv):
-    codes = (sorted(set(STATES.values())) if argv in ([], ["all"])
-             else [STATES.get(a, a).upper() for a in argv])  # accepts 'arizona' or 'AZ'
-    key = os.environ["RIDB_API_KEY"].strip().strip('"').strip("'")
-    looks_like_uuid = len(key) == 36 and key.count("-") == 4
-    print(f"Using RIDB key: {len(key)} characters, "
-          f"{'looks like' if looks_like_uuid else 'does NOT look like'} a standard RIDB key", flush=True)
-    failures = []
+    if argv in ([], ["all"]):
+        codes = None
+    else:
+        codes = sorted({STATES.get(a, a).upper() for a in argv})  # accepts 'arizona' or 'AZ'
+    with tempfile.TemporaryDirectory() as tmp:
+        path = tmp + "/ridb.zip"
+        print("Downloading Recreation.gov full data export...", flush=True)
+        download(path)
+        stops = read_export(path)
+    rough = sum(1 for s in stops if "approximate" in s[5]["location"])
+    print(f"Recreation.gov campgrounds with a US map pin: {len(stops)} ({rough} with rough pins)",
+          flush=True)
     with connect() as conn:
-        for code in codes:
-            try:
-                facilities = fetch_state(code, key)
-                stops = [s for s in map(to_stop, (f for f in facilities if in_state(f, code))) if s]
-                stops = list({s[0]: s for s in stops}.values())  # RIDB can repeat a facility across pages
-                attached, added = load(conn, code, stops)
-                print(f"{code}: {len(facilities)} facilities, {len(stops)} campgrounds -> "
-                      f"{attached} matched OSM, {added} new", flush=True)
-            except Exception as e:  # keep going with the other states
-                failures.append(code)
-                print(f"{code}: FAILED: {e}", flush=True)
-    if failures:
-        sys.exit(f"Failed states: {failures}")
+        found, attached, added, removed, before = load(conn, stops, codes)
+    print(f"{'all states' if codes is None else ' '.join(codes)}: {found} campgrounds "
+          f"(was {before}) -> {attached} matched OSM, {added} added/updated, "
+          f"{removed} old Recreation.gov-only stops removed", flush=True)
 
 
 if __name__ == "__main__":
