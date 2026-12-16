@@ -81,6 +81,10 @@ def agency_name(orgs, org_id):
 def read_export(path):
     with zipfile.ZipFile(path) as z:
         orgs = {r["OrgID"].strip(): r for r in rows(z, "Organizations_API_v1.csv")}
+        fac_org = {}
+        for e in rows(z, "OrgEntities_API_v1.csv"):
+            if (e.get("EntityType") or "").strip().lower() != "rec area":   # facility-level rows
+                fac_org.setdefault(e["EntityID"].strip(), e["OrgID"].strip())
         addr = {}
         for a in rows(z, "FacilityAddresses_API_v1.csv"):
             st = (a.get("AddressStateCode") or "").strip().upper()
@@ -104,13 +108,14 @@ def read_export(path):
                 continue
             if not (17 <= lat <= 72 and -180 <= lon <= -64):   # no pin, or not in the US
                 continue
-            camps.append((f, lat, lon))
+            camps.append((f, lat, lon, fac_org.get(f["FacilityID"].strip())
+                          or (f.get("ParentOrgID") or "").strip()))
     # Pins shared by two or more campgrounds, or with 2 or fewer decimals (~1 km), are rough.
     pins = {}
-    for f, lat, lon in camps:
+    for f, lat, lon, org in camps:
         pins[(lat, lon)] = pins.get((lat, lon), 0) + 1
     out = {}
-    for f, lat, lon in camps:
+    for f, lat, lon, org in camps:
         fid = f["FacilityID"].strip()
         rough = (pins[(lat, lon)] > 1
                  or min(decimals(f["FacilityLatitude"]), decimals(f["FacilityLongitude"])) <= 2)
@@ -124,7 +129,7 @@ def read_export(path):
             "url": f"https://www.recreation.gov/camping/campgrounds/{fid}",
             "updated": (f.get("LastUpdatedDate") or "").strip() or None,
             "source": "Recreation.gov",
-            "agency": agency_name(orgs, (f.get("ParentOrgID") or "").strip()),
+            "agency": agency_name(orgs, org),
             "address": addr_text,
             "location": "Recreation.gov coordinates" + (" (approximate)" if rough else ""),
         }
