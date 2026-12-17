@@ -57,6 +57,8 @@ SKIP_WORDS = ("neighborhood market", "pharmacy", "vision", "auto care", "tire", 
 # Brands that are one business for de-duplication (a store and its fuel/truck lot = one stop).
 BRAND_GROUP = {"ta travel": "ta", "travelcenters of america": "ta", "ta express": "ta"}
 SAME_STOP_METERS = 300
+# The same campground / rest area is often mapped twice (an outline and a point) under one name.
+SAME_NAME_METERS = 500
 
 # OSM features we keep (osmium tags-filter expressions).
 FILTERS = [
@@ -208,6 +210,20 @@ def read_features(path):
                 parking.append((osm_id(props), row))
             else:
                 rows[osm_id(props)] = row
+    # Same name + same type within SAME_NAME_METERS = one place: keep the most detailed feature
+    # (most tags, then areas over points), so a campground mapped as outline + point shows once.
+    named = sorted(rows.items(), key=lambda kv: (-len(kv[1][0]), kv[1][2].get("type") == "Point"))
+    seen, rows = {}, {}
+    for rid, row in named:
+        tags, stop_type, geom = row
+        name = (tags.get("name") or "").strip().lower()
+        pt = first_point(geom)
+        key = (stop_type, name)
+        if name and pt and any(meters_apart(pt, q) <= SAME_NAME_METERS for q in seen.get(key, [])):
+            continue
+        if name and pt:
+            seen.setdefault(key, []).append(pt)
+        rows[rid] = row
     # A store, its fuel station and its truck lot are often separate map features:
     # keep one per brand within SAME_STOP_METERS. Different brands next door both stay.
     kept = {}
