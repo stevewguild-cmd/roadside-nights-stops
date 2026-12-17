@@ -263,6 +263,11 @@ def main(argv):
           flush=True)
     with connect() as conn:
         found, attached, added, removed, before = load(conn, stops, codes)
+        # Last step of every load: each stop's nearest town (all states, so stops near a state
+        # line can use a town across it, and Recreation.gov-only stops get one too).
+        with conn.cursor() as cur:
+            cur.execute("select public.refresh_near_towns()")
+            print(f"Nearest town set for {cur.fetchone()[0]} stops", flush=True)
     print(f"{'all states' if codes is None else ' '.join(codes)}: {found} campgrounds "
           f"(was {before}) -> {attached} matched OSM, {added} added/updated, "
           f"{removed} old Recreation.gov-only stops removed", flush=True)
