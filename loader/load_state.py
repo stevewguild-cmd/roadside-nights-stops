@@ -1,5 +1,8 @@
 """Load overnight stops for US states from Geofabrik OpenStreetMap extracts into Supabase.
 
+Also loads the state's named cities, towns and villages into public.towns, and sets each stop's
+nearest town (stops.near_town / near_town_mi, computed by public.refresh_near_towns).
+
 Usage:  python loader/load_state.py alabama new-jersey      (or: all)
 Needs:  osmium-tool on PATH, psycopg 3, env DATABASE_URL (Supabase session pooler URL).
 """
@@ -64,6 +67,10 @@ FILTERS = [
 ]
 
 DISPERSED_CAMP_TYPES = {"wildcamp", "non_designated"}
+
+# Places used to say which town a stop is near (hamlets are too small to be useful).
+TOWN_FILTER = "n/place=city,town,village"
+TOWN_KINDS = {"city", "town", "village"}
 
 # Map features we never load, even if OpenStreetMap still lists them. Mis-tagged places that
 # would mislead travelers. Add the id ("n" node / "w" way / "r" relation + OSM id) and a note.
@@ -161,8 +168,13 @@ def extract(slug, workdir):
     out = os.path.join(workdir, f"{slug}-stops.geojsonseq")
     run(["osmium", "export", filtered, "-f", "geojsonseq", "-o", out, "--overwrite",
          "--attributes=type,id", "--geometry-types=point,linestring,polygon"])
+    towns_pbf = os.path.join(workdir, f"{slug}-towns.osm.pbf")
+    run(["osmium", "tags-filter", pbf, TOWN_FILTER, "-o", towns_pbf, "--overwrite"])
+    towns_out = os.path.join(workdir, f"{slug}-towns.geojsonseq")
+    run(["osmium", "export", towns_pbf, "-f", "geojsonseq", "-o", towns_out, "--overwrite",
+         "--attributes=type,id", "--geometry-types=point"])
     os.remove(pbf)
-    return out
+    return out, towns_out
 
 
 def meters_apart(a, b):
@@ -255,6 +267,64 @@ def load(conn, state, rows):
     return loaded
 
 
+def read_towns(path):
+    """Named city / town / village points from the state's map file."""
+    towns = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip().lstrip("\x1e")
+            if not line:
+                continue
+            feat = json.loads(line)
+            props = feat.get("properties") or {}
+            geom = feat.get("geometry") or {}
+            name = (props.get("name") or "").strip()
+            kind = props.get("place")
+            if not name or kind not in TOWN_KINDS or geom.get("type") != "Point":
+                continue
+            lon, lat = geom["coordinates"][:2]
+            try:
+                pop = int(str(props.get("population") or "").replace(",", "").split(".")[0])
+            except ValueError:
+                pop = None
+            towns[osm_id(props)] = (name, kind, pop, lat, lon)
+    return towns
+
+
+def load_towns(conn, state, towns):
+    """Upsert the state's towns, drop ones gone from the map (only if the load looks complete),
+    then refresh near_town for the state's stops."""
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute("select now()")
+            started = cur.fetchone()[0]
+            cur.execute("""create temp table towns_in (id text, name text, kind text, population int,
+                           lat float8, lon float8) on commit drop""")
+            with cur.copy("copy towns_in (id, name, kind, population, lat, lon) from stdin") as cp:
+                for tid, (name, kind, pop, lat, lon) in towns.items():
+                    cp.write_row((tid, name, kind, pop, lat, lon))
+            cur.execute("""
+                insert into public.towns (id, name, kind, state, population, lat, lon, geom, last_seen)
+                select id, name, kind, %(state)s, population, lat, lon,
+                       extensions.st_setsrid(extensions.st_makepoint(lon, lat), 4326)::extensions.geography,
+                       now()
+                from towns_in
+                on conflict (id) do update set
+                  name = excluded.name, kind = excluded.kind, state = excluded.state,
+                  population = excluded.population, lat = excluded.lat, lon = excluded.lon,
+                  geom = excluded.geom, last_seen = excluded.last_seen
+            """, {"state": state})
+            loaded = cur.rowcount
+            cur.execute("select count(*) from public.towns where state = %s and last_seen < %s",
+                        (state, started))
+            stale = cur.fetchone()[0]
+            if stale and loaded >= stale * 2:
+                cur.execute("delete from public.towns where state = %s and last_seen < %s",
+                            (state, started))
+            cur.execute("select public.refresh_near_towns(%s)", (state,))
+    return loaded
+
+
 def connect():
     """Connect with just the password secret (DB_PASSWORD); fall back to a full DATABASE_URL."""
     if os.environ.get("DB_PASSWORD"):
@@ -276,9 +346,13 @@ def main(argv):
             t0 = time.time()
             try:
                 with tempfile.TemporaryDirectory() as tmp:
-                    rows = read_features(extract(slug, tmp))
+                    stops_path, towns_path = extract(slug, tmp)
+                    rows = read_features(stops_path)
+                    towns = read_towns(towns_path)
                 n = load(conn, STATES[slug], rows)
-                print(f"{STATES[slug]}: {n} stops loaded in {time.time() - t0:.0f}s", flush=True)
+                t = load_towns(conn, STATES[slug], towns)
+                print(f"{STATES[slug]}: {n} stops and {t} towns loaded in {time.time() - t0:.0f}s",
+                      flush=True)
             except Exception as e:  # keep going with the other states
                 failures.append(slug)
                 print(f"{slug}: FAILED: {e}", flush=True)
