@@ -33,6 +33,7 @@ from load_state import STATES, connect
 
 EXPORT = "https://ridb.recreation.gov/downloads/RIDBFullExport_V1_CSV.zip"
 MATCH_METERS = 300
+NAME_MATCH_METERS = 3000      # same name (ignoring "Campground", "CG"...) within ~2 miles = same place
 NEAR_STATE_METERS = 25000     # trust the nearest mapped stop's state within this distance
 FAR_STATE_METERS = 300000     # last resort when there is no address on file
 MIN_COMPLETE = 0.8            # only clean out old rows if this load found >= 80% as many
@@ -210,6 +211,32 @@ def load(conn, stops, codes):
                     limit 1) m
                 order by m.stop_id, m.d
             """, {"m": MATCH_METERS})
+            # Pins often sit far apart for the same campground (entrance vs. center): also match by
+            # name within NAME_MATCH_METERS, skipping cabins, shelters, ranger stations and day use.
+            cur.execute("""
+                insert into ridb_match (ridb_id, stop_id)
+                select distinct on (m.stop_id) r.id, m.stop_id
+                from ridb_in r
+                cross join lateral (
+                    select s.id as stop_id, extensions.st_distance(s.geom, r.geog) as d
+                    from public.stops s
+                    where s.source = 'osm'
+                      and s.stop_type in ('campground', 'dispersed_camping')
+                      and extensions.st_dwithin(s.geom, r.geog, %(nm)s)
+                      and public.stop_name_key(s.name) is not null
+                      and public.stop_name_key(r.name) is not null
+                      and (public.stop_name_key(s.name) = public.stop_name_key(r.name)
+                           or (length(public.stop_name_key(r.name)) >= 5
+                               and position(public.stop_name_key(r.name) in public.stop_name_key(s.name)) > 0)
+                           or (length(public.stop_name_key(s.name)) >= 5
+                               and position(public.stop_name_key(s.name) in public.stop_name_key(r.name)) > 0))
+                    order by s.geom operator(extensions.<->) r.geog
+                    limit 1) m
+                where r.id not in (select ridb_id from ridb_match)
+                  and m.stop_id not in (select stop_id from ridb_match)
+                  and r.name !~* '(cabin|shelter|ranger|station|day use|picnic|lookout|group)'
+                order by m.stop_id, m.d
+            """, {"nm": NAME_MATCH_METERS})
             # Clear old Recreation.gov details from OSM stops in scope, then re-attach.
             cur.execute(f"""update public.stops s set tags = s.tags - 'ridb'
                             where s.source = 'osm' and s.tags ? 'ridb' and {scope}""",
