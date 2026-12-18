@@ -1,0 +1,32 @@
+name: Keep Supabase awake
+
+# Supabase pauses free projects after about a week with little database activity.
+# This runs one small stop search every 3 days so the app's database stays awake.
+on:
+  schedule:
+    - cron: "23 14 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3"
+      - name: Run a small stop search
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python - <<'EOF'
+          import os
+          import psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+              n = conn.execute(
+                  "select count(*) from public.stops_near_point(39.74, -104.99, 24000, null, 20)"
+              ).fetchone()[0]
+              print(f"Keep-awake OK: {n} stops found near Denver")
+          EOF
