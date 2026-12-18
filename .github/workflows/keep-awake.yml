@@ -19,12 +19,16 @@ jobs:
         run: pip install "psycopg[binary]>=3.2,<3.3"
       - name: Run a small stop search
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           python - <<'EOF'
           import os
           import psycopg
-          with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+          with psycopg.connect(
+              host="aws-1-us-east-2.pooler.supabase.com", port=5432, dbname="postgres",
+              user="postgres.frueniflnzbkqnwgnyes", password=os.environ["DB_PASSWORD"].strip(),
+              sslmode="require",
+          ) as conn:
               n = conn.execute(
                   "select count(*) from public.stops_near_point(39.74, -104.99, 24000, null, 20)"
               ).fetchone()[0]
