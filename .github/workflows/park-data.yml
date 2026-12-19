@@ -1,0 +1,65 @@
+name: Park data and alerts (NPS)
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3" "requests>=2.31,<3"
+      - name: Copy parks and current alerts from the National Park Service
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          NPS_API_KEY: ${{ secrets.NPS_API_KEY }}
+        run: |
+          python - <<'EOF'
+          import os, sys, requests, psycopg
+          key = os.environ.get("NPS_API_KEY", "").strip()
+          if not key:
+              sys.exit("NPS_API_KEY secret is missing - add it in Settings > Secrets > Actions")
+          base = "https://developer.nps.gov/api/v1/"
+          def fetch(endpoint, extra=""):
+              out, start = [], 0
+              while True:
+                  r = requests.get(f"{base}{endpoint}?limit=500&start={start}{extra}",
+                                   headers={"X-Api-Key": key, "User-Agent": "RoadsideNights/1.0"}, timeout=60)
+                  r.raise_for_status()
+                  j = r.json()
+                  data = j.get("data", [])
+                  out += data
+                  start += len(data)
+                  if not data or start >= int(j.get("total", 0)):
+                      return out
+          parks = fetch("parks")
+          alerts = fetch("alerts")
+          def f(x):
+              try: return float(x)
+              except (TypeError, ValueError): return None
+          with psycopg.connect(host="aws-1-us-east-2.pooler.supabase.com", port=5432, dbname="postgres",
+                               user="postgres.frueniflnzbkqnwgnyes", password=os.environ["DB_PASSWORD"].strip(),
+                               sslmode="require") as conn:
+              with conn.cursor() as cur:
+                  for p in parks:
+                      cur.execute("""insert into public.parks(park_code, full_name, name, designation, states, lat, lon, url, updated_at)
+                                     values (%s,%s,%s,%s,%s,%s,%s,%s, now())
+                                     on conflict (park_code) do update set full_name=excluded.full_name, name=excluded.name,
+                                       designation=excluded.designation, states=excluded.states, lat=excluded.lat, lon=excluded.lon,
+                                       url=excluded.url, updated_at=now()""",
+                                  (p.get("parkCode"), p.get("fullName"), p.get("name"), p.get("designation"), p.get("states"),
+                                   f(p.get("latitude")), f(p.get("longitude")), p.get("url")))
+                  # alerts are "current state only": replace the whole set each night
+                  if alerts:
+                      cur.execute("delete from public.park_alerts")
+                      for a in alerts:
+                          cur.execute("""insert into public.park_alerts(id, park_code, title, category, description, url, last_indexed)
+                                         values (%s,%s,%s,%s,%s,%s, nullif(%s,'')::timestamptz)
+                                         on conflict (id) do nothing""",
+                                      (a.get("id"), a.get("parkCode"), a.get("title"), a.get("category"),
+                                       a.get("description"), a.get("url"), a.get("lastIndexedDate") or ""))
+          print(f"Parks: {len(parks)}  Alerts: {len(alerts)}")
+          EOF
