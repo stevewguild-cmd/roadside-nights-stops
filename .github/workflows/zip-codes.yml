@@ -1,0 +1,54 @@
+name: US ZIP codes (GeoNames)
+on:
+  schedule:
+    - cron: "41 7 5 * *"
+  workflow_dispatch:
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3" "requests>=2.31,<3"
+      - name: Copy the US ZIP code list from GeoNames (CC BY 4.0)
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          python - <<'EOF'
+          import io, os, sys, zipfile, requests, psycopg
+          r = requests.get("https://download.geonames.org/export/zip/US.zip",
+                           headers={"User-Agent": "RoadsideNights/1.0"}, timeout=120)
+          r.raise_for_status()
+          text = zipfile.ZipFile(io.BytesIO(r.content)).read("US.txt").decode("utf-8")
+          rows = {}
+          for line in text.splitlines():
+              c = line.split("\t")
+              if len(c) < 11 or c[0] != "US":
+                  continue
+              z = c[1].strip()
+              if len(z) != 5 or not z.isdigit():
+                  continue
+              try:
+                  lat, lon = float(c[9]), float(c[10])
+              except ValueError:
+                  continue
+              acc = int(c[11]) if len(c) > 11 and c[11].strip().isdigit() else None
+              rows[z] = (z, c[2].strip(), c[4].strip(), c[3].strip(), c[5].strip(), lat, lon, acc)
+          if len(rows) < 30000:
+              sys.exit(f"Only {len(rows)} ZIP codes in the download - not loading, something is wrong")
+          with psycopg.connect(host="aws-1-us-east-2.pooler.supabase.com", port=5432, dbname="postgres",
+                               user="postgres.frueniflnzbkqnwgnyes", password=os.environ["DB_PASSWORD"].strip(),
+                               sslmode="require") as conn:
+              with conn.cursor() as cur:
+                  cur.executemany("""insert into public.zip_codes(zip, place, state, state_name, county, lat, lon, accuracy, source, updated_at)
+                                     values (%s,%s,%s,%s,%s,%s,%s,%s,'GeoNames (CC BY 4.0)', now())
+                                     on conflict (zip) do update set place=excluded.place, state=excluded.state,
+                                       state_name=excluded.state_name, county=excluded.county, lat=excluded.lat,
+                                       lon=excluded.lon, accuracy=excluded.accuracy, source=excluded.source, updated_at=now()""",
+                                  list(rows.values()))
+                  cur.execute("select count(*) from public.zip_codes")
+                  total = cur.fetchone()[0]
+          print(f"ZIP codes in download: {len(rows)}  ZIP codes in table: {total}")
+          EOF
