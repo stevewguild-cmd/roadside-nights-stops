@@ -76,7 +76,7 @@ jobs:
                                       (v.get("id"), v.get("parkCode"), v.get("name"), f(v.get("latitude")), f(v.get("longitude")), v.get("url")))
                   # entrance stations (from the NPS places list) = the gates people actually drive through
                   if entrances:
-                      cur.execute("delete from public.park_places where kind = 'entrance'")
+                      cur.execute("delete from public.park_places where kind = 'entrance' and id not like 'manual:%%'")
                       for p in entrances:
                           codes = [x.get("parkCode") for x in (p.get("relatedParks") or []) if x.get("parkCode")]
                           if not codes:
