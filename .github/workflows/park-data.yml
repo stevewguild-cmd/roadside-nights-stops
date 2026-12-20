@@ -38,6 +38,11 @@ jobs:
           parks = fetch("parks")
           alerts = fetch("alerts")
           centers = fetch("visitorcenters")
+          places = fetch("places")
+          import re as _re
+          ent_re = _re.compile(r"\bentrance\b", _re.I)
+          bad_re = _re.compile(r"\b(road|trail|trailhead|sign|kiosk|parking|exhibit|wayside|overlook|picnic|tunnel|lodge|cave entrance|historic|natural entrance)\b", _re.I)
+          entrances = [p for p in places if ent_re.search(p.get("title") or "") and not bad_re.search(p.get("title") or "")]
           def f(x):
               try: return float(x)
               except (TypeError, ValueError): return None
@@ -69,5 +74,15 @@ jobs:
                           cur.execute("""insert into public.park_places(id, park_code, kind, name, lat, lon, url)
                                          values (%s,%s,'visitor center',%s,%s,%s,%s) on conflict (id) do nothing""",
                                       (v.get("id"), v.get("parkCode"), v.get("name"), f(v.get("latitude")), f(v.get("longitude")), v.get("url")))
-          print(f"Parks: {len(parks)}  Alerts: {len(alerts)}  Visitor centers: {len(centers)}")
+                  # entrance stations (from the NPS places list) = the gates people actually drive through
+                  if entrances:
+                      cur.execute("delete from public.park_places where kind = 'entrance'")
+                      for p in entrances:
+                          codes = [x.get("parkCode") for x in (p.get("relatedParks") or []) if x.get("parkCode")]
+                          if not codes:
+                              continue
+                          cur.execute("""insert into public.park_places(id, park_code, kind, name, lat, lon, url)
+                                         values (%s,%s,'entrance',%s,%s,%s,%s) on conflict (id) do nothing""",
+                                      ("ent:" + p.get("id"), codes[0], p.get("title"), f(p.get("latitude")), f(p.get("longitude")), p.get("url")))
+          print(f"Parks: {len(parks)}  Alerts: {len(alerts)}  Visitor centers: {len(centers)}  Places: {len(places)}  Entrances: {len(entrances)}")
           EOF
