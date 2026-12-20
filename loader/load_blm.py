@@ -16,8 +16,12 @@ import urllib.request
 
 from load_state import connect
 
-SERVICE = ("https://gis.blm.gov/arcgis/rest/services/recreation/"
-           "BLM_Natl_Recreation/MapServer/3/query")
+# BLM is moving its national services from /arcgis/ to /natl/ (see blm.gov/services/geospatial);
+# try the new address first and fall back to the old one.
+SERVICES = (
+    "https://gis.blm.gov/natl/rest/services/recreation/BLM_Natl_Recreation/MapServer/3/query",
+    "https://gis.blm.gov/arcgis/rest/services/recreation/BLM_Natl_Recreation/MapServer/3/query",
+)
 WHERE = "FET_TYPE IN (3, 10) OR FET_SUBTYPE = 'Campsite - Undeveloped'"
 FIELDS = ["GLOBALID", "FET_NAME", "FET_TYPE", "FET_SUBTYPE", "LAT", "LONG", "UNIT_NAME",
           "ADMIN_ST", "WEB_LINK", "DESCRIPTION"]
@@ -25,11 +29,30 @@ MATCH_METERS = 300
 PAGE = 1000
 
 
+_service_ok = []
+
+
 def query(params):
     params = dict(params, f="json")
-    req = urllib.request.Request(SERVICE, data=urllib.parse.urlencode(params).encode(),
+    services = _service_ok or list(SERVICES)
+    last = None
+    for service in services:
+        try:
+            data = _query_one(service, params)
+            if not _service_ok:
+                _service_ok.append(service)
+                print(f"using {service}", flush=True)
+            return data
+        except OSError as e:
+            last = e
+            print(f"{service} failed ({e}); trying the next address", flush=True)
+    raise last
+
+
+def _query_one(service, params):
+    req = urllib.request.Request(service, data=urllib.parse.urlencode(params).encode(),
                                  headers={"User-Agent": "RoadsideNights-loader/1.0"})
-    for attempt in range(1, 6):
+    for attempt in range(1, 4):
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 data = json.load(r)
@@ -37,7 +60,7 @@ def query(params):
                 raise OSError(str(data["error"]))
             return data
         except OSError as e:
-            if attempt == 5:
+            if attempt == 3:
                 raise
             print(f"request failed ({e}); retrying", flush=True)
             time.sleep(20 * attempt)
