@@ -207,6 +207,15 @@ def load(conn, stops, codes):
                     where s.source = 'osm'
                       and s.stop_type in ('campground', 'dispersed_camping')
                       and extensions.st_dwithin(s.geom, r.geog, %(m)s)
+                      -- Being close is not enough: a group site, cabin, yurt, pavilion or a differently
+                      -- named campground next door must not be folded into this campground.
+                      and ((s.name ~* '\\mgroup\\M') = (r.name ~* '\\mgroup\\M'))
+                      and (r.name !~* '(cabin|shelter|yurt|lookout|pavilion|equestrian|horse camp|day use|picnic|guard station)'
+                           or s.name ~* '(cabin|shelter|yurt|lookout|pavilion|equestrian|horse camp|day use|picnic|guard station)')
+                      and (public.stop_name_key(s.name) is null or public.stop_name_key(r.name) is null
+                           or public.stop_name_key(s.name) = public.stop_name_key(r.name)
+                           or position(public.stop_name_key(r.name) in public.stop_name_key(s.name)) > 0
+                           or position(public.stop_name_key(s.name) in public.stop_name_key(r.name)) > 0)
                     order by s.geom operator(extensions.<->) r.geog
                     limit 1) m
                 order by m.stop_id, m.d
