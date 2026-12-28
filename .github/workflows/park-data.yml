@@ -102,14 +102,18 @@ jobs:
                                    sslmode="require") as conn2:
                   with conn2.cursor() as cur:
                       for c in campgrounds:
-                          cur.execute("""insert into public.nps_campgrounds(id, park_code, name, lat, lon, total_sites, reservable, fcfs, reservation_url, updated_at)
-                                         values (%s,%s,%s,%s,%s,%s,%s,%s,%s, now())
+                          cur.execute("""insert into public.nps_campgrounds(id, park_code, name, lat, lon, total_sites, reservable, fcfs, reservation_url, access_roads, rv_info, directions, description, url, updated_at)
+                                         values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, now())
                                          on conflict (id) do update set park_code=excluded.park_code, name=excluded.name, lat=excluded.lat, lon=excluded.lon,
                                            total_sites=excluded.total_sites, reservable=excluded.reservable, fcfs=excluded.fcfs,
-                                           reservation_url=excluded.reservation_url, updated_at=now()""",
+                                           reservation_url=excluded.reservation_url, access_roads=excluded.access_roads, rv_info=excluded.rv_info,
+                                 directions=excluded.directions, description=excluded.description, url=excluded.url, updated_at=now()""",
                                       (c.get("id"), c.get("parkCode"), c.get("name"), f(c.get("latitude")), f(c.get("longitude")),
                                        n((c.get("campsites") or {}).get("totalSites")), n(c.get("numberOfSitesReservable")),
-                                       n(c.get("numberOfSitesFirstComeFirstServe")), c.get("reservationUrl")))
+                                       n(c.get("numberOfSitesFirstComeFirstServe")), c.get("reservationUrl"),
+                             "; ".join((c.get("accessibility") or {}).get("accessRoads") or []) or None,
+                             (c.get("accessibility") or {}).get("rvInfo") or None,
+                             c.get("directionsOverview") or None, c.get("description") or None, c.get("url") or None))
                       cur.execute(r"""
                           with m as (
                             select distinct on (s.id) s.id, s.tags, c.name, c.total_sites, c.reservable, c.fcfs, c.reservation_url
