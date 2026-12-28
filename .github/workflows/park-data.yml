@@ -96,6 +96,7 @@ jobs:
               try: return int(str(x).strip())
               except (TypeError, ValueError): return None
           matched = 0
+          added = 0
           if campgrounds:
               with psycopg.connect(host="aws-1-us-east-2.pooler.supabase.com", port=5432, dbname="postgres",
                                    user="postgres.frueniflnzbkqnwgnyes", password=os.environ["DB_PASSWORD"].strip(),
@@ -116,9 +117,10 @@ jobs:
                              c.get("directionsOverview") or None, c.get("description") or None, c.get("url") or None))
                       cur.execute(r"""
                           with m as (
-                            select distinct on (s.id) s.id, s.tags, c.name, c.total_sites, c.reservable, c.fcfs, c.reservation_url
+                            select distinct on (s.id) s.id, s.tags, s.category, c.name, c.total_sites, c.reservable, c.fcfs, c.reservation_url, c.access_roads, c.directions
                             from public.nps_campgrounds c
-                            join public.stops s on s.category = 'National Park campground'
+                            join public.stops s on (s.category = 'National Park campground'
+                         or (s.category = 'Campground' and public.stop_name_key(s.name) = public.stop_name_key(c.name)))
                               and s.name !~* '\mgroup\M'
                               and ST_DWithin(s.geom::geography, ST_SetSRID(ST_MakePoint(c.lon, c.lat), 4326)::geography, 1500)
                             where c.lat is not null and c.lon is not null and (c.reservable is not null or c.fcfs is not null)
@@ -126,7 +128,8 @@ jobs:
                           )
                           insert into public.stop_tag_patches(stop_id, patch, note)
                           select id, jsonb_strip_nulls(jsonb_build_object(
-                                   'nps_sites_total', total_sites, 'nps_sites_reservable', reservable, 'nps_sites_fcfs', fcfs, 'nps_campground', name,
+                                   'nps_sites_total', total_sites, 'nps_sites_reservable', reservable, 'nps_sites_fcfs', fcfs, 'nps_campground', name, 'road_access', access_roads, 'road_directions', directions,
+                         'operator', case when category = 'Campground' and coalesce(tags->>'operator', '') = '' then 'National Park Service' end,
                                    'reserve_url', case when coalesce(tags->>'reserve_url', '') = '' and reservation_url ~* 'recreation\.gov/camping/campgrounds/'
                                                         then reservation_url end)),
                                  'NPS campground site counts (park-data workflow)'
@@ -136,5 +139,33 @@ jobs:
                       matched = cur.rowcount
                       cur.execute("""update public.stops s set tags = coalesce(s.tags, '{}'::jsonb) || p.patch
                                      from public.stop_tag_patches p where p.stop_id = s.id and p.note = 'NPS campground site counts (park-data workflow)'""")
-          print(f"NPS campgrounds: {len(campgrounds)}  Stops matched: {matched}")
+                      # drive-in NPS campgrounds that no other source has -> new stops (source nps), refreshed nightly
+                      cur.execute(r"""
+                          with cand as (
+                            select c.* from public.nps_campgrounds c
+                            where c.lat is not null and c.lon is not null
+                              and c.park_code not in ('viis', 'sapu', 'vibe', 'buis', 'npsa', 'wapa', 'amme')
+                              and c.name !~* '(back ?country|backpack|boat-in|walk-in|wilderness|cabin|lean-to|\mhut\M|group|horse|hiker-biker|closed)'
+                              and ((c.access_roads is not null and c.access_roads <> 'No Roads') or (c.access_roads is null and c.name ~* '\mcampground\M'))
+                              and not exists (select 1 from public.stops s where s.source <> 'nps' and s.name !~* '(group|horse)'
+                                              and ST_DWithin(s.geom, ST_SetSRID(ST_MakePoint(c.lon, c.lat), 4326)::geography, 1500))
+                          )
+                          insert into public.stops(id, name, stop_type, state, lat, lon, geom, tags, source, last_seen, near_town, near_town_mi)
+                          select 'nps:' || c.id, c.name, 'campground', z.state, c.lat, c.lon, ST_SetSRID(ST_MakePoint(c.lon, c.lat), 4326)::geography,
+                                 jsonb_strip_nulls(jsonb_build_object('name', c.name, 'operator', 'National Park Service', 'website', c.url,
+                                   'reserve_url', case when c.reservation_url ~* 'recreation\.gov/camping/campgrounds/' then c.reservation_url end,
+                                   'road_access', c.access_roads, 'road_directions', c.directions,
+                                   'nps_sites_total', c.total_sites, 'nps_sites_reservable', c.reservable, 'nps_sites_fcfs', c.fcfs,
+                                   'nps_campground', c.name, 'park_code', c.park_code)),
+                                 'nps', now(),
+                                 case when t.name is not null then t.name || ', ' || t.state end, t.miles
+                          from cand c
+                          cross join lateral (select zc.state from public.zip_codes zc
+                                              order by (zc.lat - c.lat)^2 + ((zc.lon - c.lon) * cos(radians(c.lat)))^2 limit 1) z
+                          left join lateral (select * from public.nearest_town(c.lat, c.lon) limit 1) t on true
+                          on conflict (id) do update set name = excluded.name, tags = excluded.tags, lat = excluded.lat, lon = excluded.lon,
+                            geom = excluded.geom, last_seen = now(), near_town = excluded.near_town, near_town_mi = excluded.near_town_mi
+                      """)
+                      added = cur.rowcount
+          print(f"NPS campgrounds: {len(campgrounds)}  Stops matched: {matched}  NPS-only stops: {added}")
           EOF
