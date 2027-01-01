@@ -276,6 +276,11 @@ def load(conn, state, rows):
                 from (select *, extensions.st_pointonsurface(
                                   extensions.st_setsrid(extensions.st_geomfromgeojson(geojson), 4326)) as p
                       from incoming) s
+                -- Canadian loads: skip features from the extract's overlap into the US (keep
+                -- only points within 1 km of a Canadian province/territory outline).
+                where not %(canada)s or exists (
+                    select 1 from public.regions r where r.country = 'CA'
+                    and extensions.st_dwithin(r.geom::extensions.geography, s.p::extensions.geography, 1000))
                 on conflict (id) do update set
                   name = excluded.name, stop_type = excluded.stop_type, state = excluded.state,
                   lat = excluded.lat, lon = excluded.lon, geom = excluded.geom,
@@ -283,7 +288,9 @@ def load(conn, state, rows):
                            then jsonb_build_object('ridb', public.stops.tags -> 'ridb')
                            else '{}'::jsonb end,
                   last_seen = excluded.last_seen
-            """, {"state": state})
+                -- A border feature found in both a US and a Canadian extract keeps its country.
+                where public.country_of_state(public.stops.state) = public.country_of_state(excluded.state)
+            """, {"state": state, "canada": state in PROVINCES.values()})
             loaded = cur.rowcount
             # Remove this state's OSM stops that no longer exist in OSM, but only when the new load
             # looks complete (guards against a bad or partial download wiping good data).
