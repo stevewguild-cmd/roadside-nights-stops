@@ -15,14 +15,26 @@ on:
     - cron: "37 8 4 * *"   # monthly refresh, 4th of each month
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      provinces: ${{ steps.list.outputs.provinces }}
+    steps:
+      - id: list
+        env:
+          PROVINCES: ${{ github.event.inputs.provinces || 'yukon british-columbia alberta' }}
+        run: |
+          python3 -c 'import json, os; print("provinces=" + json.dumps(os.environ["PROVINCES"].split()))' >> "$GITHUB_OUTPUT"
+
   load:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        province: ${{ fromJSON(format('["{0}"]', replace(github.event.inputs.provinces || 'yukon british-columbia alberta', ' ', '","'))) }}
+        province: ${{ fromJSON(needs.plan.outputs.provinces) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install osmium
