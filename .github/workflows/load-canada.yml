@@ -1,0 +1,39 @@
+name: Load Canada stops
+
+# Canadian provinces/territories along the Alaska Highway (BC, Yukon, Alberta).
+# Stops, towns and province outlines go into Supabase; Canadian stops only show on trips
+# that enter one of the outlines (public.route_country_set / point_country).
+
+on:
+  workflow_dispatch:
+    inputs:
+      provinces:
+        description: "Geofabrik names separated by spaces"
+        required: true
+        default: "yukon british-columbia alberta"
+  schedule:
+    - cron: "37 8 4 * *"   # monthly refresh, 4th of each month
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        province: ${{ fromJSON(format('["{0}"]', replace(github.event.inputs.provinces || 'yukon british-columbia alberta', ' ', '","'))) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install osmium
+        run: sudo apt-get update && sudo apt-get install -y osmium-tool
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: pip install "psycopg[binary]>=3.2,<3.3"
+      - name: Load ${{ matrix.province }}
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python loader/load_state.py ${{ matrix.province }}
