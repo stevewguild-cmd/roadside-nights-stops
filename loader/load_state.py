@@ -3,7 +3,10 @@
 Also loads the state's named cities, towns and villages into public.towns, and sets each stop's
 nearest town (stops.near_town / near_town_mi, computed by public.refresh_near_towns).
 
-Usage:  python loader/load_state.py alabama new-jersey      (or: all)
+Usage:  python loader/load_state.py alabama new-jersey      (or: all = every US state)
+        python loader/load_state.py yukon british-columbia alberta   (Canadian provinces/territories)
+Canadian loads also store the province outline in public.regions; Canadian stops only show on
+trips that enter one of those outlines (see public.route_country_set / point_country).
 Needs:  osmium-tool on PATH, psycopg 3, env DATABASE_URL (Supabase session pooler URL).
 """
 import json
@@ -34,6 +37,12 @@ STATES = {
 }
 
 GEOFABRIK = "https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf"
+
+# Canadian provinces/territories along the Alaska Highway (Geofabrik names -> our state codes).
+# Codes must match public.country_of_state(). Loaded by the load-canada workflow, not by "all".
+PROVINCES = {"british-columbia": "BC", "yukon": "YT", "alberta": "AB"}
+GEOFABRIK_CANADA = "https://download.geofabrik.de/north-america/canada/{slug}-latest.osm.pbf"
+REGIONS = {**STATES, **PROVINCES}
 
 # Big-box stores and truck stops that often allow overnight parking (by brand or name).
 # Matching is on the start of the brand/name, lowercased. Policies vary by store: the app
@@ -150,7 +159,7 @@ def run(cmd):
 
 def extract(slug, workdir):
     pbf = os.path.join(workdir, f"{slug}.osm.pbf")
-    url = GEOFABRIK.format(slug=slug)
+    url = (GEOFABRIK_CANADA if slug in PROVINCES else GEOFABRIK).format(slug=slug)
     print(f"Downloading {url}", flush=True)
     req = urllib.request.Request(url, headers={"User-Agent": "RoadsideNights-loader/1.0"})
     for attempt in range(1, 6):  # retry brief network hiccups
@@ -175,8 +184,17 @@ def extract(slug, workdir):
     towns_out = os.path.join(workdir, f"{slug}-towns.geojsonseq")
     run(["osmium", "export", towns_pbf, "-f", "geojsonseq", "-o", towns_out, "--overwrite",
          "--attributes=type,id", "--geometry-types=point"])
+    region_out = None
+    if slug in PROVINCES:
+        # The province/territory outline, used to tell whether a trip enters Canada.
+        region_pbf = os.path.join(workdir, f"{slug}-region.osm.pbf")
+        run(["osmium", "tags-filter", pbf, f"r/ISO3166-2=CA-{PROVINCES[slug]}", "-o", region_pbf,
+             "--overwrite"])
+        region_out = os.path.join(workdir, f"{slug}-region.geojsonseq")
+        run(["osmium", "export", region_pbf, "-f", "geojsonseq", "-o", region_out, "--overwrite",
+             "--attributes=type,id", "--geometry-types=polygon"])
     os.remove(pbf)
-    return out, towns_out
+    return out, towns_out, region_out
 
 
 def meters_apart(a, b):
@@ -341,6 +359,31 @@ def load_towns(conn, state, towns):
     return loaded
 
 
+def load_region(conn, code, path):
+    """Store a province/territory outline in public.regions (simplified; only used for checks)."""
+    best = None
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip().lstrip("\x1e")
+            if not line:
+                continue
+            feat = json.loads(line)
+            geom = feat.get("geometry") or {}
+            if geom.get("type") in ("Polygon", "MultiPolygon"):
+                if best is None or len(line) > best[0]:
+                    best = (len(line), geom, (feat.get("properties") or {}).get("name"))
+    if best is None:
+        raise RuntimeError(f"no outline found for {code}")
+    with conn.cursor() as cur:
+        cur.execute("""
+            insert into public.regions (code, country, name, geom, updated_at)
+            values (%s, 'CA', %s, extensions.st_multi(extensions.st_simplifypreservetopology(
+                    extensions.st_setsrid(extensions.st_geomfromgeojson(%s), 4326), 0.002)), now())
+            on conflict (code) do update set name = excluded.name, geom = excluded.geom,
+                                             updated_at = now()
+        """, (code, best[2], json.dumps(best[1])))
+
+
 def connect():
     """Connect with just the password secret (DB_PASSWORD); fall back to a full DATABASE_URL."""
     if os.environ.get("DB_PASSWORD"):
@@ -353,21 +396,23 @@ def connect():
 
 def main(argv):
     slugs = list(STATES) if argv in ([], ["all"]) else argv
-    unknown = [s for s in slugs if s not in STATES]
+    unknown = [s for s in slugs if s not in REGIONS]
     if unknown:
-        sys.exit(f"Unknown state names: {unknown}. Use Geofabrik names like new-jersey.")
+        sys.exit(f"Unknown state names: {unknown}. Use Geofabrik names like new-jersey or yukon.")
     failures = []
     with connect() as conn:
         for slug in slugs:
             t0 = time.time()
             try:
                 with tempfile.TemporaryDirectory() as tmp:
-                    stops_path, towns_path = extract(slug, tmp)
+                    stops_path, towns_path, region_path = extract(slug, tmp)
                     rows = read_features(stops_path)
                     towns = read_towns(towns_path)
-                n = load(conn, STATES[slug], rows)
-                t = load_towns(conn, STATES[slug], towns)
-                print(f"{STATES[slug]}: {n} stops and {t} towns loaded in {time.time() - t0:.0f}s",
+                    if region_path:
+                        load_region(conn, REGIONS[slug], region_path)
+                n = load(conn, REGIONS[slug], rows)
+                t = load_towns(conn, REGIONS[slug], towns)
+                print(f"{REGIONS[slug]}: {n} stops and {t} towns loaded in {time.time() - t0:.0f}s",
                       flush=True)
             except Exception as e:  # keep going with the other states
                 failures.append(slug)
